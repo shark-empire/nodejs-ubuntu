@@ -61,10 +61,14 @@ jobs:
           else
             curl -fsSL --retry 3 https://nodejs.org/dist/index.json -o index.json
             if [ "$CHANNEL" = "lts" ]; then
-              version=$(jq -r '.[] | select(.lts != false) | .version' index.json | sort -V | tail -n1)
-            else
-              version=$(jq -r '.[].version' index.json | sort -V | tail -n1)
-            fi
+
+          version=$(jq -r '.[] | select(.lts != false) | select(.version | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .version' index.json | sort -V | tail -n1)
+
+          else
+
+          version=$(jq -r '.[] | select(.version | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .version' index.json | sort -V | tail -n1)
+
+          fi
           fi
 
           if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
