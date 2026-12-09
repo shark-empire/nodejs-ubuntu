@@ -1,0 +1,221 @@
+name: Build Node.js (Ubuntu amd64)
+
+# Builds Node.js (with the npm that ships inside it) from the official source
+# tarball on an Ubuntu x86_64 runner and publishes it as a GitHub Release.
+#
+#  - Every day it checks nodejs.org for the newest version and builds it only
+#    if this repo has no release for it yet (so most runs finish in seconds).
+#  - You can also run it by hand: Actions > "Build Node.js (Ubuntu amd64)" >
+#    Run workflow, optionally picking the LTS line or an exact version.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release line to build when no exact version is given"
+        type: choice
+        options:
+          - latest
+          - lts
+        default: latest
+      version:
+        description: "Exact version to build, e.g. v26.1.0 (overrides channel)"
+        type: string
+        required: false
+        default: ""
+      force:
+        description: "Rebuild and replace the release even if it already exists"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 5 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-node
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Find version to build
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - name: Pick version
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          WANT: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          CHANNEL="${CHANNEL:-latest}"
+
+          if [ -n "${WANT:-}" ]; then
+            version="v${WANT#v}"
+          else
+            curl -fsSL --retry 3 https://nodejs.org/dist/index.json -o index.json
+            if [ "$CHANNEL" = "lts" ]; then
+              version=$(jq -r '.[] | select(.lts != false) | .version' index.json | sort -V | tail -n1)
+            else
+              version=$(jq -r '.[].version' index.json | sort -V | tail -n1)
+            fi
+          fi
+
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected version string: '$version'" >&2
+            exit 1
+          fi
+
+          build=true
+          if [ "${FORCE:-false}" != "true" ] \
+             && gh release view "node-$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            build=false
+            echo "Release node-$version already exists - nothing to do."
+          else
+            echo "Will build Node.js $version"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Compile and publish
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-24.04   # x86_64 (amd64)
+    timeout-minutes: 360
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out this repo (for install.sh)
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential python3 ccache xz-utils jq
+
+      - name: Configure ccache
+        run: |
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_MAXSIZE=3G"
+            echo "CCACHE_COMPRESS=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-x64-${{ env.VERSION }}
+          restore-keys: |
+            ccache-linux-x64-
+
+      - name: Download and verify Node.js source
+        run: |
+          set -euo pipefail
+          base="https://nodejs.org/dist/$VERSION"
+          curl -fsSL --retry 3 -O "$base/node-$VERSION.tar.xz"
+          curl -fsSL --retry 3 -O "$base/SHASUMS256.txt"
+          grep " node-$VERSION.tar.xz\$" SHASUMS256.txt | sha256sum -c -
+          tar -xJf "node-$VERSION.tar.xz"
+
+      - name: Compile (this is the slow step)
+        run: |
+          set -euo pipefail
+          cd "node-$VERSION"
+          export CC="ccache gcc" CXX="ccache g++"
+          gcc --version | head -n1
+          ./configure --prefix=/ --dest-cpu=x64 --dest-os=linux
+          make -j"$(nproc)"
+          ccache --show-stats || true
+
+      - name: Stage the install tree
+        run: |
+          set -euo pipefail
+          name="node-$VERSION-linux-x64"
+          stage="$GITHUB_WORKSPACE/stage/$name"
+          cd "node-$VERSION"
+          # Same invocation the Node.js project uses for its official binaries.
+          make install DESTDIR="$stage" PORTABLE=1
+
+          # Safety net: make sure bin/npm, bin/npx (and corepack, if present)
+          # are relative symlinks so the tree works from any location.
+          for t in npm npx corepack; do
+            if [ -L "$stage/bin/$t" ]; then
+              target=$(readlink "$stage/bin/$t")
+              case "$target" in
+                /*) ln -sfn "..$target" "$stage/bin/$t" ;;
+              esac
+            fi
+          done
+
+          mkdir -p "$stage/share/doc/node"
+          cp LICENSE "$stage/share/doc/node/LICENSE"
+
+      - name: Smoke test (from a different directory, to prove it is relocatable)
+        run: |
+          set -euo pipefail
+          name="node-$VERSION-linux-x64"
+          cp -a "stage/$name" "$RUNNER_TEMP/moved"
+          n="$RUNNER_TEMP/moved/bin"
+
+          [ "$("$n/node" --version)" = "$VERSION" ]
+          "$n/npm" --version
+          "$n/npx" --version
+          "$n/node" -e "
+            require('node:zlib'); require('node:crypto'); require('node:http');
+            console.log('node', process.version, 'openssl', process.versions.openssl,
+                        'v8', process.versions.v8, process.arch, process.platform);
+          "
+          [ -f "$RUNNER_TEMP/moved/lib/node_modules/npm/package.json" ]
+          ldd "$n/node" | sed 's/^/  /'
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="node-$VERSION-linux-x64"
+          mkdir -p dist
+          tar -C stage -cf - "$name" | xz -T0 -9 > "dist/$name.tar.xz"
+          (cd dist && sha256sum "$name.tar.xz" > SHA256SUMS)
+          # Stamp this repo's name into the installer and ship it with the release.
+          sed "s|__REPO__|$GITHUB_REPOSITORY|g" install.sh > dist/install.sh
+          chmod +x dist/install.sh
+          ls -lh dist
+
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          tag="node-$VERSION"
+          npm_version=$("stage/node-$VERSION-linux-x64/bin/npm" --version)
+          gcc_version=$(gcc --version | head -n1)
+
+          cat > notes.md <<EOF
+          Node.js **$VERSION** with npm **$npm_version**, compiled from the official
+          source tarball (checksum verified against nodejs.org) on Ubuntu 24.04, x86_64.
+
+          Install or upgrade on Ubuntu:
+
+              curl -fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/install.sh | bash
+
+          Compiler: $gcc_version
+          Built by workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          EOF
+
+          # Replace an existing release of the same version (the "force" case).
+          gh release delete "$tag" --cleanup-tag --yes >/dev/null 2>&1 || true
+
+          gh release create "$tag" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Node.js $VERSION (Ubuntu amd64, built from source)" \
+            --notes-file notes.md \
+            --latest
